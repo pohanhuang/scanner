@@ -41,6 +41,7 @@ const (
 	CriteriaKeyImageScanned                  string = "imageScanned"
 	CriteriaKeyImageSigned                   string = "imageSigned"
 	CriteriaKeyRunAsRoot                     string = "runAsRoot"
+	CriteriaKeyRunsWithGroupIDZero           string = "runsWithGroupIdZero"
 	CriteriaKeyRunAsPrivileged               string = "runAsPrivileged"
 	CriteriaKeyImageCompliance               string = "imageCompliance" // secrets, setIdPerm from scanning image results
 	CriteriaKeyEnvVarSecrets                 string = "envVarSecrets"   // secrets from yaml resources

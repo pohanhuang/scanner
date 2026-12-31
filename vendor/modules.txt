@@ -605,7 +605,7 @@ github.com/munnerz/goautoneg
 # github.com/ncruces/go-strftime v1.0.0
 ## explicit; go 1.17
 github.com/ncruces/go-strftime
-# github.com/neuvector/neuvector v0.0.0-20261222160309-aecf1c992bb1
+# github.com/neuvector/neuvector v0.0.0-20261222160309-aecf1c992bb1 => github.com/pohanhuang/neuvector v0.0.0-20261231071931-095b7f25dbb2
 ## explicit; go 1.27.5
 github.com/neuvector/neuvector/controller/api
 github.com/neuvector/neuvector/share
@@ -1651,3 +1651,4 @@ sigs.k8s.io/structured-merge-diff/v6/value
 ## explicit; go 1.22
 sigs.k8s.io/yaml
 # k8s.io/cri-api => k8s.io/cri-api v0.25.16
+# github.com/neuvector/neuvector => github.com/pohanhuang/neuvector v0.0.0-20261231071931-095b7f25dbb2

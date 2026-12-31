@@ -151,6 +151,7 @@ message ScanResult {
     string Created = 26;
     ScanTypeMap ScanTypesRequested = 27;
     OSScanStatus OSScanStatus = 28;
+    ImageGroupIdentity ImageGroupIdentity = 29;
 }
 
 message ScanSignatureInfo {
@@ -201,4 +202,19 @@ message ScannerSettings {
     string httpProxy = 3;
     string httpsProxy = 4;
     string noProxy = 5;
+}
+
+// Present only when the scanner has established Linux group identity for this manifest.
+message ImageGroupIdentity {
+    string ManifestDigest = 1;
+    string ConfigUser = 2;
+    repeated ImageUser Users = 3;
+    repeated string RootGroupNames = 4;
+    repeated string RootGroupMembers = 5;
+}
+
+message ImageUser {
+    string Name = 1;
+    int64 UID = 2;
+    int64 GID = 3;
 }

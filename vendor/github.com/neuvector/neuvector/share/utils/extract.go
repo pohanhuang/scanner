@@ -17,7 +17,7 @@ import (
 )
 
 var (
-	ErrRequestCanceled     = errors.New("request conceled")
+	ErrRequestCanceled     = errors.New("request canceled")
 	ErrCouldNotWriteToDisk = errors.New("could not write to disk")
 )
 
@@ -62,6 +62,12 @@ func EnsureBaseDir(fpath string) error {
 }
 
 func ExtractAllArchive(dst string, r io.Reader, maxFileSize int64) (int64, error) {
+	return ExtractArchiveWithObserver(dst, r, maxFileSize, nil)
+}
+
+// ExtractArchiveWithObserver lets a caller inspect each tar header and optionally
+// mirror the contents of regular files without decompressing the layer twice.
+func ExtractArchiveWithObserver(dst string, r io.Reader, maxFileSize int64, observe func(*tar.Header) io.Writer) (int64, error) {
 	var untarSize int64
 
 	tr, err := tarutil.NewTarReadCloser(r)
@@ -105,6 +111,10 @@ func ExtractAllArchive(dst string, r io.Reader, maxFileSize int64) (int64, error
 			return untarSize, tarutil.ErrExtractedFileTooBig
 		}
 		untarSize += header.Size
+		var mirror io.Writer
+		if observe != nil {
+			mirror = observe(header)
+		}
 
 		// check the file type
 		switch header.Typeflag {
@@ -137,11 +147,15 @@ func ExtractAllArchive(dst string, r io.Reader, maxFileSize int64) (int64, error
 			}
 
 			// copy over contents
-			if _, err := io.Copy(f, tr); err != nil {
+			var dst io.Writer = f
+			if mirror != nil {
+				dst = io.MultiWriter(f, mirror)
+			}
+			if _, err := io.Copy(dst, tr); err != nil {
 				log.WithFields(log.Fields{"err": err}).Error("copy")
 				return untarSize, err
 			}
-			// manually close here after each file operation; defering would cause each file close
+			// manually close here after each file operation; deferring would cause each file close
 			// to wait until all operations have completed.
 			f.Close()
 
