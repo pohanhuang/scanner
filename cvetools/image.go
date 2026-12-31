@@ -44,10 +44,11 @@ type imageManifest struct {
 }
 
 type downloadLayerResult struct {
-	layer   string
-	Size    int64
-	TarSize int64
-	err     error
+	layer    string
+	Size     int64
+	TarSize  int64
+	Identity *layerIdentity
+	err      error
 }
 
 func parseSocketFromRepo(repo string) (string, string) {
@@ -198,7 +199,7 @@ func (s *ScanTools) LoadLocalImage(ctx context.Context, repository, tag, imgPath
 
 	log.WithFields(log.Fields{"imageName": imageName, "downloads": downloads}).Debug()
 
-	layerModules, errCode := getImageLayerIterate(ctx, downloads, nil, imgPath, parsingCaps,
+	layerModules, errCode := getImageLayerIterate(ctx, downloads, nil, imgPath, parsingCaps, false,
 		func(ctx context.Context, layer string) (interface{}, int64, error) {
 			blob := blobs[layer]
 			file, err := os.Open(filepath.Join(repoFolder, blob))
@@ -407,9 +408,10 @@ func getImageLayers(tmpDir string, imageTar string) ([]string, map[string]string
 }
 
 type LayerFiles struct {
-	Size int64
-	Pkgs map[string][]byte
-	Apps map[string][]scan.AppPackage
+	Size     int64
+	Pkgs     map[string][]byte
+	Apps     map[string][]scan.AppPackage
+	identity *layerIdentity // moved to the layer cache record after extraction
 }
 
 func getApkPackages(fullpath string) ([]byte, error) {
@@ -435,13 +437,13 @@ func getApkPackages(fullpath string) ([]byte, error) {
 
 func getImageLayerIterate(
 	ctx context.Context, layers []string, sizes map[string]int64, imgPath string,
-	parsingCaps *share.ParsingCaps,
+	parsingCaps *share.ParsingCaps, needIdentity bool,
 	layerReader func(ctx context.Context, layer string) (interface{}, int64, error),
 ) (map[string]*LayerFiles, share.ScanErrorCode) { // layer -> filename -> file content
 	lfs := make(map[string]*LayerFiles)
 
 	// download layered images into image folder
-	layerInfo, err := downloadLayers(ctx, layers, sizes, imgPath, layerReader)
+	layerInfo, err := downloadLayers(ctx, layers, sizes, imgPath, needIdentity, layerReader)
 	if err != nil {
 		log.WithFields(log.Fields{"error": err}).Error("Open image layer fail")
 		return nil, share.ScanErrorCode_ScanErrFileSystem
@@ -453,9 +455,10 @@ func getImageLayerIterate(
 		log.WithFields(log.Fields{"layer": layer}).Debug()
 
 		var size int64
+		var identity *layerIdentity
 		layerPath := filepath.Join(imgPath, layer)
 		if info, ok := layerInfo[layer]; ok {
-			size = info.Size
+			size, identity = info.Size, info.Identity
 		}
 
 		pathMap, err := selectiveFilesFromPath(layerPath, maxFileSize, func(path, fullpath string) bool {
@@ -519,7 +522,7 @@ func getImageLayerIterate(
 			curLayerFiles[filename] = data
 		}
 
-		lfs[layer] = &LayerFiles{Size: size, Pkgs: curLayerFiles, Apps: curLayerApps.Data()}
+		lfs[layer] = &LayerFiles{Size: size, Pkgs: curLayerFiles, Apps: curLayerApps.Data(), identity: identity}
 	}
 
 	return lfs, share.ScanErrorCode_ScanErrNone
@@ -564,7 +567,7 @@ func sortLayersBySize(layerMap map[string]int64) []layerSize {
 //	containerd uses the download altogether
 const downloadThrottlingVolume = 400 * 1024 * 1024 // the average could be around this level, decompressed size could be 4x more
 
-func downloadLayers(ctx context.Context, layers []string, sizes map[string]int64, imgPath string,
+func downloadLayers(ctx context.Context, layers []string, sizes map[string]int64, imgPath string, needIdentity bool,
 	layerReader func(ctx context.Context, layer string) (interface{}, int64, error),
 ) (map[string]*downloadLayerResult, error) {
 	bHasSizeInfo := (len(sizes) > 0) // sizes data is from schema v2
@@ -613,6 +616,7 @@ func downloadLayers(ctx context.Context, layers []string, sizes map[string]int64
 			var size int64
 			var rd interface{}
 			var retry int
+			var identity *layerIdentity
 
 			layerPath := filepath.Join(imgPath, ml)
 			if bHasSizeInfo && sl == 0 {
@@ -630,25 +634,34 @@ func downloadLayers(ctx context.Context, layers []string, sizes map[string]int64
 				rd, size, err = layerReader(ctx, ml)
 				if err == nil {
 					// unpack image data
+					reader := rd.(io.ReadCloser)
 					if _, err = os.Stat(layerPath); os.IsNotExist(err) { // ignored if it was untarred before
 						err = os.MkdirAll(layerPath, 0o755)
 						if err != nil {
+							reader.Close()
 							log.WithFields(log.Fields{"error": err, "path": layerPath}).Error("Failed to make dir")
 							// local file error, no retry
 							break
 						}
 
-						size, err = utils.ExtractAllArchive(layerPath, rd.(io.ReadCloser), -1)
+						if dg := goDigest.Digest(ml); needIdentity && dg.Validate() == nil && dg.Algorithm() == goDigest.SHA256 {
+							size, identity, err = extractIdentityLayer(layerPath, reader, dg)
+						} else {
+							size, err = utils.ExtractAllArchive(layerPath, reader, -1)
+						}
+						reader.Close()
 						if err != nil {
 							log.WithFields(log.Fields{"error": err, "path": layerPath}).Error("Failed to unzip image")
 							os.RemoveAll(layerPath)
 							continue
 						}
+					} else {
+						reader.Close()
 					}
 					break
 				}
 			}
-			done <- &downloadLayerResult{layer: ml, err: err, Size: size, TarSize: sl}
+			done <- &downloadLayerResult{layer: ml, err: err, Size: size, TarSize: sl, Identity: identity}
 		}()
 
 		for accumlates > downloadThrottlingVolume { // pause and wait for released resources
@@ -734,13 +747,19 @@ func collectLayerRawRecord(imgPath string, downloads []string) (map[string][]sha
 	return secretLogs, setidPermLogs, fmap, removed
 }
 
-func DownloadRemoteImage(ctx context.Context, rc *scan.RegClient, name, imgPath string, layers []string, sizes map[string]int64, cacher *ImageLayerCacher, parsingCaps *share.ParsingCaps) (map[string]*LayerRecord, share.ScanErrorCode) {
+func DownloadRemoteImage(ctx context.Context, rc *scan.RegClient, name, imgPath string, layers []string, sizes map[string]int64, cacher *ImageLayerCacher, parsingCaps *share.ParsingCaps, needIdentity bool) (map[string]*LayerRecord, share.ScanErrorCode) {
 	var downloads []string // download layer requests
 	var total_downloaded int64
 
 	log.WithFields(log.Fields{"name": name}).Debug()
 	cacheLayers := make(map[string]*LayerRecord)
 	keepers := utils.NewSet()
+	cacheKey := func(layer string) string {
+		if needIdentity {
+			return layer + "_verified_identity_v1"
+		}
+		return layer
+	}
 	for i := len(layers) - 1; i >= 0; i-- { // v2
 		layer := layers[i]
 		if layer == "" {
@@ -754,8 +773,8 @@ func DownloadRemoteImage(ctx context.Context, rc *scan.RegClient, name, imgPath 
 		}
 
 		lr := LayerRecord{}
-		keepers.Add(cacher.RecordName(layer, &lr)) // reference for write recor
-		if _, err := cacher.ReadRecordCache(layer, &lr); err == nil {
+		keepers.Add(cacher.RecordName(cacheKey(layer), &lr))
+		if _, err := cacher.ReadRecordCache(cacheKey(layer), &lr); err == nil {
 			// log.WithFields(log.Fields{"layer": layer}).Debug("rec")
 			cacheLayers[layer] = &lr
 		} else {
@@ -765,7 +784,7 @@ func DownloadRemoteImage(ctx context.Context, rc *scan.RegClient, name, imgPath 
 
 	log.WithFields(log.Fields{"downloads": downloads}).Debug()
 	// scheme is always set to v1 because layers of v2 image have been reversed in GetImageInfo.
-	layerModules, err := getImageLayerIterate(ctx, downloads, sizes, imgPath, parsingCaps, func(ctx context.Context, layer string) (interface{}, int64, error) {
+	layerModules, err := getImageLayerIterate(ctx, downloads, sizes, imgPath, parsingCaps, needIdentity, func(ctx context.Context, layer string) (interface{}, int64, error) {
 		return downloadRemoteLayer(ctx, rc, name, goDigest.Digest(layer))
 	})
 
@@ -783,12 +802,15 @@ func DownloadRemoteImage(ctx context.Context, rc *scan.RegClient, name, imgPath 
 					SecretLogs: slogs,
 					SetidPerm:  plogs,
 				},
-				Files:   flogs,
-				Removed: rlogs,
+				Files:    flogs,
+				Removed:  rlogs,
+				Identity: mod.identity,
 			}
 
-			if err := cacher.WriteRecordCache(layer, &layerRec, keepers); err != nil {
-				log.WithFields(log.Fields{"error": err, "layer": layer}).Error()
+			if !needIdentity || layerRec.Identity != nil {
+				if err := cacher.WriteRecordCache(cacheKey(layer), &layerRec, keepers); err != nil {
+					log.WithFields(log.Fields{"error": err, "layer": layer}).Error()
+				}
 			}
 			// merging cacher's records
 			cacheLayers[layer] = &layerRec
@@ -796,7 +818,7 @@ func DownloadRemoteImage(ctx context.Context, rc *scan.RegClient, name, imgPath 
 		}
 	} else {
 		for layer, mod := range layerModules {
-			cacheLayers[layer] = &LayerRecord{Modules: mod}
+			cacheLayers[layer] = &LayerRecord{Modules: mod, Identity: mod.identity}
 			total_downloaded += mod.Size
 		}
 	}

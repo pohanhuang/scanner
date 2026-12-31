@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	goDigest "github.com/opencontainers/go-digest"
 	log "github.com/sirupsen/logrus"
 
 	"github.com/neuvector/neuvector/share"
@@ -380,11 +381,18 @@ func (cv *ScanTools) ScanImage(ctx context.Context, req *share.ScanImageRequest,
 			return result, nil
 		}
 
+		identity := readIdentityManifest(info, func(dg goDigest.Digest) (io.ReadCloser, error) {
+			reader, _, err := rc.DownloadLayer(ctx, req.Repository, dg)
+			return reader, err
+		})
 		// There is a download timeout inside this function
-		layerRecords, errCode = DownloadRemoteImage(ctx, rc, req.Repository, imgPath, info.Layers, info.Sizes, cv.LayerCacher, cv.parsingCaps)
+		layerRecords, errCode = DownloadRemoteImage(ctx, rc, req.Repository, imgPath, info.Layers, info.Sizes, cv.LayerCacher, cv.parsingCaps, identity != nil)
 		if errCode != share.ScanErrorCode_ScanErrNone {
 			result.Error = errCode
 			return result, nil
+		}
+		if identity != nil {
+			result.ImageGroupIdentity = identity.identity(layerRecords)
 		}
 
 		layers = info.Layers

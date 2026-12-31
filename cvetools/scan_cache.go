@@ -22,10 +22,11 @@ type SecretPermLogs struct {
 }
 
 type LayerRecord struct {
-	Modules *LayerFiles     `json:"modules,omitempty"`
-	Secrets *SecretPermLogs `json:"secret_logs,omitempty"`
-	Files   []string        `json:"files,omitempty"`
-	Removed []string        `json:"removed_file,omitempty"`
+	Modules  *LayerFiles     `json:"modules,omitempty"`
+	Secrets  *SecretPermLogs `json:"secret_logs,omitempty"`
+	Files    []string        `json:"files,omitempty"`
+	Removed  []string        `json:"removed_file,omitempty"`
+	Identity *layerIdentity  `json:"identity,omitempty"`
 }
 
 type cacheData struct {
